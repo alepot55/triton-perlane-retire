@@ -13,78 +13,38 @@ One row is one lane, one step to the right is one iteration: the first 32 trip c
 
 ## Try it without a GPU
 
-This builds the plugin against the published Triton 3.8.0 wheel, with no build of Triton itself. It needs Linux on x86-64, CMake, Ninja, a C++17 compiler and a 370 MB download, the LLVM that Triton 3.8.0 pins.
+This builds the plugin against the published Triton 3.9.0 wheel, with no build of Triton itself. It needs Linux on x86-64, Python 3.11 or later, CMake, Ninja, a C++20 compiler and the LLVM that Triton 3.9.0 pins, a download of about 400 MB.
 
 ```bash
 git clone https://github.com/alepot55/triton-perlane-retire
 cd triton-perlane-retire
-pip install triton==3.8.0
-git clone --depth 1 -b v3.8.0 https://github.com/triton-lang/triton triton-src
-curl -L https://oaitriton.blob.core.windows.net/public/llvm-builds/llvm-5f07f818-ubuntu-x64-1.tar.gz | tar xz
+pip install triton==3.9.0
+curl -L https://oaitriton.blob.core.windows.net/public/llvm-builds/llvm-b010a18d-ubuntu-x64-1.tar.gz | tar xz
 
-mkdir -p gen/include/triton
-echo '#define TRITON_VERSION "3.8.0"' > gen/include/triton/Version.h
-TRITON=$(python -c "import triton, os; print(os.path.dirname(triton.__file__))")
 cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
-  -DTRITON_SRC_DIR=$PWD/triton-src \
-  -DTRITON_BUILD_DIR=$PWD/gen \
-  -DTRITON_LIB=$TRITON/_C/libtriton.so \
-  -DTRITON_LLVM_DIR=$PWD/llvm-5f07f818-ubuntu-x64-1
+  -DTRITON_WHEEL_DIR=$(python -c "import triton, os; print(os.path.dirname(triton.__file__))") \
+  -DTRITON_LLVM_DIR=$PWD/llvm-b010a18d-ubuntu-x64-1
 ninja -C build
 ```
 
-Then compile one kernel for an RTX 40 card, before and after the pass is enabled.
-
-<details>
-<summary>Save this as <code>check.py</code></summary>
-
-```python
-import triton
-import triton.language as tl
-from triton._C.libtriton import passes
-from triton.backends.compiler import GPUTarget
-from triton.compiler import ASTSource, compile
-
-import perlane_retire
-
-@triton.jit
-def kernel(inp, out):
-    i = tl.program_id(0) * 32 + tl.arange(0, 32)
-    trip = tl.load(inp + i)
-    acc = tl.zeros((32,), tl.int32)
-    j = tl.zeros((32,), tl.int32)
-    while tl.max((j < trip).to(tl.int32)) > 0:
-        active = j < trip
-        acc += tl.where(active, j, 0)
-        j += 1
-    tl.store(out + i, acc)
-
-def show(name):
-    src = ASTSource(kernel, {"inp": "*i32", "out": "*i32"}, {}, {})
-    ptx = compile(src, GPUTarget("cuda", 89, 32), {"num_warps": 1}).asm["ptx"]
-    print(name, "redux.sync", ptx.count("redux.sync"), "bar.warp.sync", ptx.count("bar.warp.sync"))
-
-show("before")
-# release 3.8.0 only: it registers the pass without the prefix that enable() expects
-passes.plugin.add_nv_per_lane_loop_retirement = passes.plugin.nv_per_lane_loop_retirement
-perlane_retire.enable()
-show("after ")
-```
-
-</details>
+Then compile a kernel for an RTX 40 card with and without the pass, and run the tests of the verifier:
 
 ```bash
-export TRITON_PLUGIN_PATHS=$PWD/build/libPerLaneLoopRetirement.so
+export PERLANE_RETIRE_LIB=$PWD/build/libPerLaneLoopRetirement.so
 export PYTHONPATH=$PWD/python
-python check.py
+python test/test_compile_ptx.py
+python test/run_tests.py $PERLANE_RETIRE_LIB
 ```
 
-```
-before redux.sync 1 bar.warp.sync 0
-after  redux.sync 0 bar.warp.sync 1
-```
+The first one prints how many `redux.sync` and `bar.warp.sync` the PTX has: 1 and 0 without the pass, 0 and 1 with it.
 
-In your own program, set the same two variables, call `enable()` in the same way, and launch kernels as usual. On Triton 3.9.0 the plugin is loaded in another way: see [Triton versions](#reference).
+In your own program:
+
+```python
+import perlane_retire
+perlane_retire.enable("build/libPerLaneLoopRetirement.so")
+# then define and launch Triton kernels as usual
+```
 
 ## What it does
 
@@ -189,55 +149,54 @@ The check assumes that a counter does not wrap around, which takes about 2<sup>3
 
 ## Measured
 
-On an RTX 4070 the benchmark goes from 100.4 to 39.9 microseconds, 2.5 times faster, with results equal to the CPU reference bit for bit ([output in the RFC](https://github.com/triton-lang/triton/issues/10773)). An earlier run recorded 4.2 times, against a slower baseline of 166.7 microseconds.
+The [benchmark](bench/bench_perlane_retire.py) on an RTX 4070 with Triton 3.9.0, median microseconds:
 
-This is a best case, because LLVM replaces the loop with a formula. Nsight counts 36.1 million issued instructions before and 0.92 million after, 39 times fewer: that is 28 per warp, with no loop left. There is no published timing yet for a loop that stays a loop.
+| | Triton | With the pass | |
+| --- | --- | --- | --- |
+| The kernel alone | 76.3 | 20.6 | 3.7 times faster |
+| With its launch, on a performance core | 93.0 | 31.7 | 2.9 times |
+| With its launch, on an efficiency core | 109.5 | 49.2 | 2.3 times |
 
-To repeat it, install PyTorch with CUDA and run the benchmark in the same shell. It checks the results against the CPU and fails if the pass did not run.
+The launch from Python costs 16 to 18 microseconds more on an efficiency core of this processor, an i7-12700, so the ratio depends on where the process runs. Every run agrees with the CPU reference bit for bit.
 
-```bash
-python -c "
-from triton._C.libtriton import passes; import runpy
-passes.plugin.add_nv_per_lane_loop_retirement = passes.plugin.nv_per_lane_loop_retirement
-runpy.run_path('bench/bench_perlane_retire.py', run_name='__main__')"
-```
+**This is a best case**, because LLVM replaces the loop with a formula. Nsight counts 36.1 million issued instructions before and 0.92 million after, 39 times fewer: that is 28 per warp, with no loop left. There is no published timing yet for a loop that stays a loop.
+
+To repeat it, install PyTorch with CUDA and run `python bench/bench_perlane_retire.py` in the same shell. It fails if the results differ or the pass did not run.
+
+<details>
+<summary>All the runs, on Triton 3.8.0 and 3.9.0</summary>
+
+Median, and the range in brackets. An unpinned run lands on either kind of core.
+
+| Triton | Runs | Without, microseconds | With, microseconds | Times faster |
+| --- | --- | --- | --- | --- |
+| 3.9.0 | 9, unpinned | 92.2 to 110.6 | 31.7 to 50.0 | 2.84 (2.19 to 3.48) |
+| 3.9.0 | 5, performance core | 93.0 (92.2 to 93.2) | 31.7 (31.7 to 32.4) | 2.91 (2.84 to 2.94) |
+| 3.9.0 | 5, efficiency core | 109.5 (108.8 to 118.5) | 49.2 (48.1 to 50.9) | 2.27 (2.19 to 2.36) |
+| 3.9.0 | kernel alone, CUDA graph | 76.3 | 20.6 | 3.70 to 3.71 |
+| 3.8.0 | 9, unpinned | 91.9 to 108.5 | 31.5 to 49.0 | 2.26 (2.20 to 2.92) |
+| 3.8.0 | 5, performance core | 92.2 (91.2 to 92.2) | 31.6 (30.7 to 31.7) | 2.91 (2.90 to 2.97) |
+| 3.8.0 | 5, efficiency core | 108.6 (107.5 to 109.6) | 48.1 (47.9 to 58.4) | 2.26 (1.87 to 2.28) |
+| 3.8.0 | kernel alone, CUDA graph | 76.3 | 20.6 | 3.70 |
+
+15 November 2026, driver 580.196.07, PyTorch 2.15.0 and 2.14.0, nothing else on the GPU. The time runs from one CUDA event to the next, around a launch from Python. The kernel alone is `triton.testing.do_bench_cudagraph`, which keeps the GPU at a higher clock. The first version of this README said 2.5 to 4.2 times, from a build of Triton's main branch.
+
+</details>
 
 ## Reference
 
 <details>
-<summary>Triton versions: 3.8.0, 3.9.0 and the pinned commit</summary>
+<summary>Triton versions: 3.9.0, 3.8.0 and main</summary>
 
 The plugin has to be built for the Triton that loads it. Triton refuses a plugin whose version differs from its own.
 
-| Triton | How the plugin is loaded | Also needed |
+| Triton | How it is built | How it is loaded |
 | --- | --- | --- |
-| main at `81a46fa`, where it was developed | `TRITON_PLUGIN_PATHS`, set before `import triton` | A build of Triton with `TRITON_EXT_ENABLED=1` |
-| 3.8.0 | `TRITON_PLUGIN_PATHS`, set before `import triton` | The alias for the pass name, as in `check.py` |
-| 3.9.0 | `passes.plugin.extend_with(path)` | C++20 |
+| 3.9.0 | against the wheel, as above | `enable(library)`, or `PERLANE_RETIRE_LIB` |
+| 3.8.0 | the wheel has no headers: clone the tag `v3.8.0`, write `triton/Version.h`, use LLVM `5f07f818` and `-DTRITON_LIB=<wheel>/_C/libtriton.so` | `TRITON_PLUGIN_PATHS`, set before `import triton` |
+| main, from `81a46fa` | against a build with `TRITON_EXT_ENABLED=1`, with `-DTRITON_SRC_DIR` | as 3.9.0 or as 3.8.0, by the age of the commit |
 
-**Triton 3.9.0 no longer reads `TRITON_PLUGIN_PATHS` from Python**, and gives no warning when it is set. Only the command-line tools, such as `triton-opt`, still do. Load the plugin yourself, before `enable()`:
-
-```python
-from triton._C.libtriton import passes
-passes.plugin.extend_with("/path/to/build/libPerLaneLoopRetirement.so")
-
-import perlane_retire
-perlane_retire.enable()
-```
-
-The 3.9.0 wheel has the headers, so no clone of Triton is needed:
-
-```bash
-pip install triton==3.9.0
-curl -L https://oaitriton.blob.core.windows.net/public/llvm-builds/llvm-b010a18d-ubuntu-x64-1.tar.gz | tar xz
-sed -i 's/CMAKE_CXX_STANDARD 17/CMAKE_CXX_STANDARD 20/' CMakeLists.txt
-TRITON=$(python -c "import triton, os; print(os.path.dirname(triton.__file__))")
-cmake -B build39 -G Ninja -DCMAKE_BUILD_TYPE=Release \
-  -DTRITON_SRC_DIR=$TRITON \
-  -DTRITON_LIB=$TRITON/_C/libtriton.so \
-  -DTRITON_LLVM_DIR=$PWD/llvm-b010a18d-ubuntu-x64-1
-ninja -C build39
-```
+Triton 3.9.0 no longer reads `TRITON_PLUGIN_PATHS` from Python. `enable()` still looks there for the library.
 
 </details>
 
@@ -246,21 +205,20 @@ ninja -C build39
 
 | Option | |
 | --- | --- |
-| `TRITON_SRC_DIR` | Triton source tree, required |
 | `TRITON_LLVM_DIR` | The LLVM and MLIR build that Triton was built with, required |
-| `TRITON_BUILD_DIR` | Triton build tree, for the generated `triton/Version.h`. Default: `TRITON_SRC_DIR` |
-| `TRITON_LIB` | `libtriton.so`, built with `TRITON_EXT_ENABLED=1` as the wheels are. Default: `python/triton/_C/libtriton.so` in the build tree |
-
-With your own build of Triton the first two are enough.
+| `TRITON_WHEEL_DIR` | The installed `triton` package, 3.9.0 or later |
+| `TRITON_SRC_DIR` | A Triton source tree, when there is no such wheel |
+| `TRITON_BUILD_DIR` | Its build tree, for the generated `triton/Version.h`. Default: `TRITON_SRC_DIR` |
+| `TRITON_LIB` | `libtriton.so`, built with `TRITON_EXT_ENABLED=1` as the wheels are. Default: the one of the wheel or of the build tree |
 
 </details>
 
 <details>
 <summary>What <code>perlane_retire.enable()</code> changes</summary>
 
-It sets `triton.knobs.runtime.add_stages_inspection_hook`, for every kernel the process compiles from then on. The hook wraps `make_llir` and puts the pass right before `add_warp_specialize_to_llvm`, the first point where the latch exists and before NVVM ops are lowered. It replaces a hook that was already there. It is part of the cache key, so a cached kernel is compiled again.
+It sets `triton.knobs.runtime.add_stages_inspection_hook`, for every kernel the process compiles from then on. The hook wraps `make_llir` and puts the pass right before `add_warp_specialize_to_llvm`, the first point where the latch exists and before NVVM ops are lowered. It replaces a hook that was already there. The bytes of the library are part of the cache key, so a new build compiles cached kernels again.
 
-- If the plugin is not loaded, `enable()` raises an error.
+- If the library is not found or the pass is not registered, `enable()` raises an error.
 - If a later Triton renames that anchor, the first compilation raises an error.
 - To switch the pass off, set the hook back to `None`.
 - With `MLIR_ENABLE_DIAGNOSTICS=remarks` Triton prints the source line of each loop the pass rewrites.
@@ -272,28 +230,7 @@ It sets `triton.knobs.runtime.add_stages_inspection_hook`, for every kernel the 
 
 [`test/nv_per_lane_loop_retirement.mlir`](test/nv_per_lane_loop_retirement.mlir) covers the plain latch, the latch with `add`, and the structs of Triton's own lowering. The refusals: a collective in the body, a live-out that is not frozen, two moving sides, a `min` reduction, a partial mask, a second exit, a moving counter read from the header after the loop, a collective in the header.
 
-The `RUN` line in the file needs `triton-opt` from a build of Triton. The wheel has no `triton-opt`, but it has `FileCheck`, and this runs the same 11 cases on 3.8.0:
-
-```python
-import pathlib, subprocess
-import triton
-from triton._C.libtriton import ir, nvidia, passes
-
-check = pathlib.Path(triton.__file__).parent / "FileCheck"
-test = pathlib.Path("test/nv_per_lane_loop_retirement.mlir").read_text()
-for n, case in enumerate(test.split("// -----"), 1):
-    path = pathlib.Path(f"/tmp/case{n}.mlir")
-    path.write_text(case)
-    context = ir.context()
-    ir.load_dialects(context)
-    nvidia.load_dialects(context)
-    module = ir.parse_mlir_module(str(path), context)
-    pm = ir.pass_manager(context)
-    passes.plugin.nv_per_lane_loop_retirement(pm)
-    pm.run(module, "test")
-    subprocess.run([check, path], input=str(module), text=True, check=True)
-    print("case", n, "passed")
-```
+The `RUN` line in the file needs `triton-opt`, which the wheel does not have. `test/run_tests.py` does the same with the wheel's own `FileCheck`, and also compares the remarks.
 
 </details>
 
