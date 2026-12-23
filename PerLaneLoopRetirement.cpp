@@ -625,6 +625,28 @@ struct NVPerLaneLoopRetirement
         }
       }
 
+      // Values computed in the header are live after the loop too: CSE makes
+      // the exit reuse the header's own extractvalue. Same rule as above. The
+      // header also runs on every iteration, so no other NVVM op may be in it.
+      for (Operation &op : *loop.getHeader()) {
+        if (isa<NVVM::NVVMDialect>(op.getDialect()) && &op != redux)
+          return;
+        for (Value res : op.getResults()) {
+          if (llvm::all_of(res.getUsers(), [&](Operation *user) {
+                return loop.isInLoop(user->getBlock());
+              }))
+            continue;
+          Root root = loop.resolveRoot(res);
+          if (loop.isInvariant(root))
+            continue;
+          if (!loop.isHeaderRoot(root))
+            return;
+          UpdateInfo u = loop.classifyUpdate(root, perLaneCmp);
+          if (u.kind != UpdateKind::Frozen && u.kind != UpdateKind::Invariant)
+            return;
+        }
+      }
+
       matches.push_back(
           {condBr, anyCmp, redux, perLane, loop.getPreheader(), liveOut});
     });

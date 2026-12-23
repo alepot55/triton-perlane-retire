@@ -283,3 +283,65 @@ llvm.func @retire_struct_carried(%trip: i32, %out: !llvm.ptr<1>) {
   llvm.store %res, %out : i32, !llvm.ptr<1>
   llvm.return
 }
+
+// -----
+
+// The code after the loop reads the header's own projection of the counter,
+// as it does once CSE has run. Every lane must see the warp's last value, so
+// a counter that keeps moving in idle lanes is not frozen.
+
+// CHECK-LABEL: @keep_header_liveout
+llvm.func @keep_header_liveout(%trip: i32, %out: !llvm.ptr<1>) {
+  %c0 = llvm.mlir.constant(0 : i32) : i32
+  %c1 = llvm.mlir.constant(1 : i32) : i32
+  %u = llvm.mlir.undef : !llvm.struct<(i32)>
+  %init = llvm.insertvalue %c0, %u[0] : !llvm.struct<(i32)>
+  llvm.br ^header(%init : !llvm.struct<(i32)>)
+^header(%j: !llvm.struct<(i32)>):
+  %jv = llvm.extractvalue %j[0] : !llvm.struct<(i32)>
+  %pred = llvm.icmp "slt" %jv, %trip : i32
+  %z = llvm.zext %pred : i1 to i32
+  %mask = llvm.mlir.constant(-1 : i32) : i32
+  // CHECK: nvvm.redux.sync
+  %r = nvvm.redux.sync max %z, %mask : i32 -> i32
+  %any = llvm.icmp "sgt" %r, %c0 : i32
+  llvm.cond_br %any, ^body, ^exit
+^body:
+  %jn = llvm.add %jv, %c1 : i32
+  %jpack = llvm.insertvalue %jn, %u[0] : !llvm.struct<(i32)>
+  llvm.br ^header(%jpack : !llvm.struct<(i32)>)
+^exit:
+  // CHECK-NOT: nvvm.bar.warp.sync
+  llvm.store %jv, %out : i32, !llvm.ptr<1>
+  llvm.return
+}
+
+// -----
+
+// The header runs on every iteration too: a shuffle in it needs all 32 lanes.
+
+// CHECK-LABEL: @keep_header_collective
+llvm.func @keep_header_collective(%trip: i32, %out: !llvm.ptr<1>) {
+  %c0 = llvm.mlir.constant(0 : i32) : i32
+  %c1 = llvm.mlir.constant(1 : i32) : i32
+  %c31 = llvm.mlir.constant(31 : i32) : i32
+  %mask = llvm.mlir.constant(-1 : i32) : i32
+  llvm.br ^header(%c0, %c0 : i32, i32)
+^header(%j: i32, %acc: i32):
+  %shfl = nvvm.shfl.sync bfly %mask, %j, %c1, %c31 : i32 -> i32
+  %pred = llvm.icmp "slt" %j, %trip : i32
+  %z = llvm.zext %pred : i1 to i32
+  // CHECK: nvvm.redux.sync
+  %r = nvvm.redux.sync max %z, %mask : i32 -> i32
+  %any = llvm.icmp "sgt" %r, %c0 : i32
+  llvm.cond_br %any, ^body, ^exit
+^body:
+  %inc = llvm.select %pred, %shfl, %c0 : i1, i32
+  %accn = llvm.add %acc, %inc : i32
+  %jn = llvm.add %j, %c1 : i32
+  llvm.br ^header(%jn, %accn : i32, i32)
+^exit:
+  // CHECK-NOT: nvvm.bar.warp.sync
+  llvm.store %acc, %out : i32, !llvm.ptr<1>
+  llvm.return
+}
