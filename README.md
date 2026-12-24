@@ -243,6 +243,6 @@ Without the pass, the time of the benchmark kernel follows the slowest lane. Ove
 
 ## Origin and licence
 
-I proposed the pass to Triton on 1 July 2026, in [RFC 10773](https://github.com/triton-lang/triton/issues/10773) and [pull request 10774](https://github.com/triton-lang/triton/pull/10774). A reviewer preferred an extension outside the tree. The pull request is closed, and this repository is that extension.
+Proposed to Triton on 1 July 2026, in [RFC 10773](https://github.com/triton-lang/triton/issues/10773) and [pull request 10774](https://github.com/triton-lang/triton/pull/10774). A reviewer preferred an extension outside the tree. The pull request is closed, and this repository is that extension.
 
 MIT, see [LICENSE](LICENSE). Alessandro Potenza, 2026.
