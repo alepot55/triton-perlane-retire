@@ -18,14 +18,13 @@ How it is loaded depends on the Triton:
   longer read by the Python bindings.
 * Triton 3.8: the library named in `TRITON_PLUGIN_PATHS` is loaded while
   `triton` is imported (set it before the import) and the pass is bound under
-  its bare name. This path is kept from the 3.8-dev build the plugin was
-  written against and has not been re-run on a 3.8.0 release.
+  its bare name.
 
 The pass runs inside `make_llir`, right after the post-conversion
 canonicalize/CSE (immediately before `add_warp_specialize_to_llvm`) -- the
 first point where the warp-uniform latch (`nvvm.redux.sync` feeding the
 loop branch) exists, and before NVVM ops are lowered further.  Insertion is
-done by wrapping the backend's `make_llir` and momentarily interposing on
+done by wrapping the `llir` stage and momentarily interposing on
 `add_warp_specialize_to_llvm`, so the upstream pipeline is not duplicated
 here; if a future Triton renames that pass, `enable()` fails loudly.
 """
@@ -104,13 +103,24 @@ def enable(library=None) -> None:
     key = _cache_key(lib)
     key_hash = hashlib.sha256(key.encode()).hexdigest()
 
+    # Keep a hook that another tool installed. A second enable() replaces ours.
+    other = knobs.runtime.add_stages_inspection_hook
+    other = getattr(other, "wrapped_hook", other)
+
     def hook(self=None, stages=None, options=None, language=None, capability=None):
         if all(a is None for a in (stages, options, language, capability)):
-            return key, key_hash
+            if other is None:
+                return key, key_hash
+            other_key, other_hash = other()
+            return (f"{key}:{other_key}",
+                    hashlib.sha256(f"{key_hash}:{other_hash}".encode()).hexdigest())
 
-        make_llir = self.make_llir
+        if other is not None:
+            other(self, stages, options, language, capability)
 
-        def make_llir_with_retire(src, metadata, opt, cap):
+        make_llir = stages["llir"]
+
+        def make_llir_with_retire(src, metadata):
             from triton._C.libtriton import nvidia
             sub = nvidia.passes.ttnvgpuir
             if not hasattr(sub, _ANCHOR):
@@ -125,12 +135,12 @@ def enable(library=None) -> None:
 
             setattr(sub, _ANCHOR, patched)
             try:
-                return make_llir(src, metadata, opt, cap)
+                return make_llir(src, metadata)
             finally:
                 setattr(sub, _ANCHOR, real)
 
-        stages["llir"] = lambda src, metadata: make_llir_with_retire(
-            src, metadata, options, capability)
-        return key, key_hash
+        stages["llir"] = make_llir_with_retire
+        return hook()
 
+    hook.wrapped_hook = other
     knobs.runtime.add_stages_inspection_hook = hook

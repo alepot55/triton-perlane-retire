@@ -1,0 +1,45 @@
+name: test
+
+# The steps of "Try it without a GPU" in the README.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "17 6 1 * *"
+
+permissions:
+  contents: read
+
+env:
+  LLVM: llvm-b010a18d-ubuntu-x64-1
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install triton==3.9.0
+      - run: sudo apt-get install -y ninja-build
+      - uses: actions/cache@v4
+        id: llvm
+        with:
+          path: ${{ env.LLVM }}
+          key: ${{ env.LLVM }}
+      - if: steps.llvm.outputs.cache-hit != 'true'
+        run: curl -fsSL "https://oaitriton.blob.core.windows.net/public/llvm-builds/$LLVM.tar.gz" | tar xz
+      - name: Build the plugin
+        run: |
+          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DTRITON_WHEEL_DIR="$(python -c 'import triton, os; print(os.path.dirname(triton.__file__))')" \
+            -DTRITON_LLVM_DIR="$PWD/$LLVM"
+          ninja -C build
+      - name: Compile a kernel with and without the pass
+        run: PERLANE_RETIRE_LIB="$PWD/build/libPerLaneLoopRetirement.so" PYTHONPATH=python python test/test_compile_ptx.py
+      - name: The 11 cases of the verifier
+        run: python test/run_tests.py build/libPerLaneLoopRetirement.so
