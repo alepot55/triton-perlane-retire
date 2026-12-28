@@ -216,7 +216,7 @@ Triton 3.9.0 no longer reads `TRITON_PLUGIN_PATHS` from Python. `enable()` still
 <details>
 <summary>What <code>perlane_retire.enable()</code> changes</summary>
 
-It sets `triton.knobs.runtime.add_stages_inspection_hook`, for every kernel the process compiles from then on. The hook wraps `make_llir` and puts the pass right before `add_warp_specialize_to_llvm`, the first point where the latch exists and before NVVM ops are lowered. It replaces a hook that was already there. The bytes of the library are part of the cache key, so a new build compiles cached kernels again.
+It sets `triton.knobs.runtime.add_stages_inspection_hook`, for every kernel the process compiles from then on. The hook wraps `make_llir` and puts the pass right before `add_warp_specialize_to_llvm`, the first point where the latch exists and before NVVM ops are lowered. A hook that was already there runs first. The bytes of the library are part of the cache key, so a new build compiles cached kernels again.
 
 - If the library is not found or the pass is not registered, `enable()` raises an error.
 - If a later Triton renames that anchor, the first compilation raises an error.

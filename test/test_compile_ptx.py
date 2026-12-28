@@ -22,6 +22,7 @@ os.environ["TRITON_CACHE_DIR"] = tempfile.mkdtemp(prefix="perlane-cache-")
 
 import triton  # noqa: E402
 import triton.language as tl  # noqa: E402
+from triton import knobs  # noqa: E402
 from triton.backends.compiler import GPUTarget  # noqa: E402
 from triton.compiler import ASTSource  # noqa: E402
 
@@ -56,13 +57,25 @@ def ptx() -> str:
 
 def main() -> int:
     base = ptx()
+
+    # A hook that was there before keeps working, and enable() twice is enable() once.
+    seen = []
+
+    def other_hook(self=None, stages=None, options=None, language=None, capability=None):
+        if stages is not None:
+            seen.append(sorted(stages))
+        return "other", "other"
+
+    knobs.runtime.add_stages_inspection_hook = other_hook
+    perlane_retire.enable()
     perlane_retire.enable()
     patched = ptx()
     n_base = base.count("redux.sync")
     n_patched = patched.count("redux.sync")
     print(f"triton {triton.__version__}: redux.sync baseline={n_base} plugin={n_patched}; "
           f"bar.warp.sync baseline={base.count('bar.warp.sync')} plugin={patched.count('bar.warp.sync')}")
-    ok = n_base >= 1 and n_patched == 0 and "bar.warp.sync" in patched
+    ok = n_base >= 1 and n_patched == 0 and patched.count("bar.warp.sync") == 1
+    ok = ok and len(seen) == 1
     print("PASS" if ok else "FAIL")
     return 0 if ok else 1
 
