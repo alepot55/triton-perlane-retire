@@ -27,16 +27,17 @@ cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
 ninja -C build
 ```
 
-Then compile a kernel for an RTX 40 card with and without the pass, and run the tests of the verifier:
+Then compile the kernels for an RTX 40 card with and without the pass, and run what comes out on the CPU:
 
 ```bash
 export PERLANE_RETIRE_LIB=$PWD/build/libPerLaneLoopRetirement.so
 export PYTHONPATH=$PWD/python
-python test/test_compile_ptx.py
+python test/test_kernels.py
+python test/fuzz.py --cases 200
 python test/run_tests.py $PERLANE_RETIRE_LIB
 ```
 
-The first one prints how many `redux.sync` and `bar.warp.sync` the PTX has: 1 and 0 without the pass, 0 and 1 with it.
+The first one takes the 8 kernels of [`bench/kernels.py`](bench/kernels.py), executes the PTX of one warp instruction by instruction, and compares the results bit for bit.
 
 In your own program:
 
@@ -104,28 +105,49 @@ $L__BB0_2:
 
 ## Which loops it rewrites
 
-| In the kernel | |
-| --- | --- |
-| A tile of 32 elements, one per lane | rewritten |
-| A tile of 64 or 128 elements | left alone |
-| `acc + tl.where(active, x, 0)` on integers | rewritten |
-| The same on floats | left alone: write `tl.where(active, acc + x, acc)` |
-| A mask that is not the loop condition itself, such as `valid & (j < n)` | left alone: load `n` as 0 where `valid` is false, and drop `valid` |
-| Two conditions joined, `(j < n) & (found == 0)` | left alone |
-| The loop counter used after the loop | left alone |
-| A store or an atomic in the loop | left alone |
+| Kernel | Condition of the loop | Version 0.1 | Now |
+| --- | --- | --- | --- |
+| Sum up to a trip count | `j < trip` | rewritten | rewritten |
+| Greatest common divisor | `y != 0` | left alone | rewritten |
+| Collatz steps | `x > 1` | rewritten | rewritten |
+| Mandelbrot | `valid & (x * x + y * y <= 4) & (it < 256)` | left alone | rewritten |
+| Sparse matrix (CSR) times vector, one row per lane | `k < end`, a sum of floats | left alone | rewritten |
+| Lookup in a hash table | `(cur != key) & (cur != -1)` | left alone | rewritten |
+| Finite automaton, one text per lane | `(pos < end) & ~done` | left alone | rewritten |
+| Sum over the bits of a word, times a row of a table | two nested loops | left alone | both rewritten |
 
-Every row was compiled on Triton 3.8.0 and 3.9.0. The pass is for NVIDIA, sm_70 or later, and does not check the architecture itself. The RFC also names sparse matrix products and expert routing: the kernels measured there join two masks, and this version leaves them alone.
+With tiles of 32, 64 and 128 elements, on one warp. In a tile of 64 a lane has two elements, and leaves when both are done.
+
+These stay as they are:
+
+| In the kernel | Instead |
+| --- | --- |
+| The loop counter used after the loop, `j` moving in every lane | `j = tl.where(active, j + 1, j)` |
+| A sum of floats that starts from a loaded value | `tl.where(active, acc + x, acc)` |
+| A value masked with only a part of the condition | mask it with the whole condition |
+| A store or an atomic in the loop | store after the loop |
+| More than one warp in a program | `num_warps=1` |
+
+With `MLIR_ENABLE_DIAGNOSTICS=remarks` Triton prints the source line of each loop, and for the ones left alone the reason.
+
+The pass is for NVIDIA, sm_80 or later, where Triton has `redux.sync`. It does not check the architecture itself.
 
 ## What the verifier checks
 
-A loop is rewritten only if all five hold.
+A loop is rewritten only if all five hold. L is the condition of the lane, what `tl.max` is taken of.
 
-1. **The latch asks "is any lane active".** An `icmp sgt` or `ne` against 0 of a `redux.sync` `max`, `umax`, `or` or `add`, over the full warp mask. Its input is one `icmp` per lane, extended from `i1` or written as `select(pred, c, 0)` with `c` above 0.
-2. **The body needs no other lane and has no effect to lose.** No NVVM op (collective, barrier, nested reduction), no call, atomic, fence or plain `llvm.store`, no inline assembly that stores or synchronises. A masked `tl.load` is allowed: a lane whose mask is off reads nothing in either version. The loop header may hold no NVVM op but the reduction.
-3. **One way in, one way out.** The latch is the only exit, and the only preheader branches unconditionally, so every lane in the `activemask` reaches the `bar.warp.sync`.
-4. **What is used after the loop is frozen.** Where the lane's condition is false, a carried value does not change: `select(pred, x, old)`, or on integers `old + select(pred, x, 0)`, also with `or` and `xor`. The check follows values through the structs Triton packs them in, and covers what the code after the loop reads from the loop header.
-5. **The condition is monotone.** Once false it stays false. Each side of the comparison is invariant, frozen, or moves by a constant step away from making it true again. `eq` and `ne` need both sides invariant or frozen.
+1. **The latch asks "is any lane active".** A `redux.sync` over the full warp mask and a comparison with a constant that together mean "L holds in some lane": `max`, `or` or `add` above 0, or `min` or `and` for a loop that runs until all are done.
+2. **The body needs no other lane and has no effect to lose.** Pure operations and loads only. No store, atomic, barrier or collective, except the latch of a nested loop that is rewritten too.
+3. **One way in, one way out.** The latch is the only exit, and every lane in the `activemask` reaches the `bar.warp.sync`.
+4. **What is used after the loop is frozen.** In an iteration where L is false, every value read after the loop keeps its bits.
+5. **The condition is stable.** Once L is false it stays false.
+
+Conditions 4 and 5 are one proof by induction. The pass writes L as a list of alternatives, each a list of comparisons, and evaluates the body of the loop under the assumption that L is false:
+
+- `tl.where(c, new, old)` is `old` if c implies L. This is what makes joined conditions and two elements per lane work.
+- A masked load whose mask is off gives its `other`.
+- `acc + 0.0` is `acc` only if `acc` cannot be -0.0, so a sum has to start from a constant that is not.
+- A comparison stays false if its two sides do not move, or move apart by constant steps, or are known.
 
 Condition 4 does not give condition 5. Take a loop that counts until it reads a zero:
 
@@ -145,7 +167,18 @@ while tl.max((c != 0).to(tl.int32)) > 0:
 
 It also refuses a loop whose counter is used after it, such as `tl.store(out + i, j)` in the example above: Triton stores the largest trip count of the warp in every lane, and a lane that left early would store its own. The first version of this repository missed that case and changed the result. `keep_header_liveout` is the test.
 
-The check assumes that a counter does not wrap around, which takes about 2<sup>31</sup> iterations with a step of 1.
+The check assumes that a signed counter does not wrap around, which takes about 2<sup>31</sup> iterations with a step of 1. An unsigned counter that goes down passes zero much sooner, so it is refused.
+
+### How the verifier is tested
+
+A proof written in C++ can be wrong too, so the result is checked from outside, without a GPU.
+
+- [`test/ptx_warp.py`](test/ptx_warp.py) executes the PTX of a warp, with lanes that go together or in random order. `redux.sync` waits for all of them, as on the GPU.
+- [`test/test_kernels.py`](test/test_kernels.py) runs the 8 kernels before and after the pass, and compares them with a reference.
+- [`test/fuzz.py`](test/fuzz.py) writes random loops, most of which must not be rewritten: half-masked updates, counters that go both ways, flags, floats, nested loops.
+- [`test/nv_per_lane_loop_retirement.mlir`](test/nv_per_lane_loop_retirement.mlir) has 24 loops in MLIR, 10 to rewrite and 14 to leave, one for each rule.
+
+This found three errors in version 0.1. It rewrote a loop with an unsigned counter going down, and one whose counter leaves the loop as a block argument, and could give another result. On 8 of 1,500 random loops it stopped the compilation. The three are fixed in 0.2.
 
 ## Measured
 
@@ -159,7 +192,7 @@ The [benchmark](bench/bench_perlane_retire.py) on an RTX 4070 with Triton 3.9.0,
 
 The launch from Python costs 16 to 18 microseconds more on an efficiency core of this processor, an i7-12700, so the ratio depends on where the process runs. Every run agrees with the CPU reference bit for bit.
 
-**This is a best case**, because LLVM replaces the loop with a formula. Nsight counts 36.1 million issued instructions before and 0.92 million after, 39 times fewer: that is 28 per warp, with no loop left. There is no published timing yet for a loop that stays a loop.
+**This is a best case**, because LLVM replaces the loop with a formula. Nsight counts 36.1 million issued instructions before and 0.92 million after, 39 times fewer: that is 28 per warp, with no loop left. There is no timing yet for the other kernels, where the loop stays a loop: [`bench/bench_kernels.py`](bench/bench_kernels.py) measures all 8, and the same work [written in CUDA](bench/threads.cu) with one thread per element. This table was made with version 0.1, which writes the same PTX for this kernel.
 
 To repeat it, install PyTorch with CUDA and run `python bench/bench_perlane_retire.py` in the same shell. It fails if the results differ or the pass did not run.
 
@@ -189,6 +222,8 @@ Median, and the range in brackets. An unpinned run lands on either kind of core.
 <summary>Triton versions: 3.9.0, 3.8.0 and main</summary>
 
 The plugin has to be built for the Triton that loads it. Triton refuses a plugin whose version differs from its own.
+
+Version 0.2 is tested on 3.9.0. The other two rows are how version 0.1 was built and loaded.
 
 | Triton | How it is built | How it is loaded |
 | --- | --- | --- |
@@ -220,15 +255,32 @@ It sets `triton.knobs.runtime.add_stages_inspection_hook`, for every kernel the 
 
 - If the library is not found or the pass is not registered, `enable()` raises an error.
 - If a later Triton renames that anchor, the first compilation raises an error.
-- To switch the pass off, set the hook back to `None`.
-- With `MLIR_ENABLE_DIAGNOSTICS=remarks` Triton prints the source line of each loop the pass rewrites.
+- `perlane_retire.disable()` takes the pass out again, and leaves the hook that was there before.
 
 </details>
 
 <details>
-<summary>Tests: 11 cases in MLIR, 3 rewritten and 8 refused</summary>
+<summary>Instructions issued by the 8 kernels, counted on the CPU</summary>
 
-[`test/nv_per_lane_loop_retirement.mlir`](test/nv_per_lane_loop_retirement.mlir) covers the plain latch, the latch with `add`, and the structs of Triton's own lowering. The refusals: a collective in the body, a live-out that is not frozen, two moving sides, a `min` reduction, a partial mask, a second exit, a moving counter read from the header after the loop, a collective in the header.
+Two warps, from `test/test_kernels.py`. An instruction counts once for each group of lanes that runs it together. This is not a time: on a GPU a load weighs more than an addition.
+
+| Kernel | Tile of 32 | With the pass | Tile of 64 | With the pass |
+| --- | --- | --- | --- | --- |
+| sum | 1,294 | 60 | 1,962 | 1,460 |
+| gcd | 610 | 306 | 1,000 | 843 |
+| collatz | 6,928 | 3,980 | 11,790 | 12,286 |
+| mandelbrot | 10,816 | 7,744 | 19,550 | 20,062 |
+| spmv | 2,504 | 1,900 | 4,306 | 3,688 |
+| probe | 1,414 | 906 | 4,885 | 3,998 |
+| dfa | 11,582 | 8,826 | 22,068 | 20,160 |
+| bits | 4,970 | 3,562 | 9,286 | 7,386 |
+
+With tiles of 64, Collatz and Mandelbrot issue a few more instructions than before. A lane has two elements there, so it leaves later, and combining their conditions costs what the reduction did.
+
+</details>
+
+<details>
+<summary>Running the MLIR cases</summary>
 
 The `RUN` line in the file needs `triton-opt`, which the wheel does not have. `test/run_tests.py` does the same with the wheel's own `FileCheck`, and also compares the remarks.
 
@@ -240,6 +292,17 @@ The `RUN` line in the file needs `triton-opt`, which the wheel does not have. `t
 Without the pass, the time of the benchmark kernel follows the slowest lane. Over 6 distributions of trip counts it is 50.3 + 1.08 m microseconds, where m is the largest trip count of a warp, averaged over the warps (R<sup>2</sup> 0.998). The same line predicts 4 other distributions within 8 percent.
 
 </details>
+
+## Related work
+
+The cost of divergent loops is old, and most of the work on it is in compilers for CUDA or in hardware.
+
+- [DARM](https://arxiv.org/abs/2107.05681) melds the two sides of a divergent branch, in LLVM.
+- [Control Flow Management in Modern GPUs](https://arxiv.org/abs/2407.02944) proposes how the Turing hardware splits and joins lanes, from experiments.
+- [Characterizing Warp Divergence from Pascal to Blackwell](https://arxiv.org/abs/2607.23402) measures it on Pascal, Ampere, Hopper and Blackwell.
+- [triton-ext](https://github.com/triton-lang/triton-ext) is where other Triton plugins live.
+
+Those start from code where each thread already has its own exit. Triton removes that exit when it lowers the loop, and this pass puts it back.
 
 ## Origin and licence
 

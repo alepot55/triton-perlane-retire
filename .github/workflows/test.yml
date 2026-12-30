@@ -24,7 +24,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: pip install triton==3.9.0
+      - run: pip install triton==3.9.0 numpy
       - run: sudo apt-get install -y ninja-build
       - uses: actions/cache@v4
         id: llvm
@@ -41,5 +41,14 @@ jobs:
           ninja -C build
       - name: Compile a kernel with and without the pass
         run: PERLANE_RETIRE_LIB="$PWD/build/libPerLaneLoopRetirement.so" PYTHONPATH=python python test/test_compile_ptx.py
-      - name: The 11 cases of the verifier
+      - name: The cases of the verifier in MLIR
         run: python test/run_tests.py build/libPerLaneLoopRetirement.so
+      - name: The CUDA kernels of the benchmark, on the CPU
+        run: python test/test_threads.py
+      - name: 8 kernels with and without the pass, run on the CPU
+        run: PERLANE_RETIRE_LIB="$PWD/build/libPerLaneLoopRetirement.so" PYTHONPATH=python python test/test_kernels.py
+      - name: Random loops, new ones in every run
+        run: |
+          echo "seed $GITHUB_RUN_NUMBER"
+          PERLANE_RETIRE_LIB="$PWD/build/libPerLaneLoopRetirement.so" PYTHONPATH=python \
+            python test/fuzz.py --cases 1000 --seed "$((GITHUB_RUN_NUMBER * 1000))"
