@@ -774,3 +774,96 @@ llvm.func @retire_nested(%trip: i32, %end: i32, %out: !llvm.ptr<1>) {
   llvm.store %acc, %out : i32, !llvm.ptr<1>
   llvm.return
 }
+
+// -----
+
+// The updates of the inner loop have no mask for the outer one. They need
+// none: a lane that is inactive outside finds 0 < 0 and does not enter.
+
+// CHECK-LABEL: @retire_not_entered
+llvm.func @retire_not_entered(%trip: i32, %end: i32, %out: !llvm.ptr<1>) {
+  %c0 = llvm.mlir.constant(0 : i32) : i32
+  %c1 = llvm.mlir.constant(1 : i32) : i32
+  %one = llvm.mlir.constant(1 : i32) : i32
+  %mask = llvm.mlir.constant(-1 : i32) : i32
+  // CHECK: activemask
+  llvm.br ^header(%c0, %c0 : i32, i32)
+^header(%j: i32, %acc: i32):
+  // CHECK-NOT: nvvm.redux.sync
+  // CHECK-NOT: activemask
+  %active = llvm.icmp "slt" %j, %trip : i32
+  %z = llvm.zext %active : i1 to i32
+  %r = nvvm.redux.sync max %z, %mask : i32 -> i32
+  %any = llvm.icmp "sgt" %r, %c0 : i32
+  // expected-remark @below {{applying per-lane loop retirement (verified: 1 live-out value(s) frozen on inactive iterations, predicate monotone)}}
+  llvm.cond_br %any, ^body, ^exit
+^body:
+  %last = llvm.select %active, %end, %c0 : i1, i32
+  llvm.br ^inner(%c0, %acc : i32, i32)
+^inner(%k: i32, %sum: i32):
+  %go = llvm.icmp "slt" %k, %last : i32
+  %zi = llvm.zext %go : i1 to i32
+  %ri = nvvm.redux.sync max %zi, %mask : i32 -> i32
+  %anyi = llvm.icmp "sgt" %ri, %c0 : i32
+  // expected-remark @below {{applying per-lane loop retirement (verified: 1 live-out value(s) frozen on inactive iterations, predicate monotone)}}
+  llvm.cond_br %anyi, ^step, ^after
+^step:
+  %inc = llvm.select %go, %one, %c0 : i1, i32
+  %sumn = llvm.add %sum, %inc : i32
+  %kn = llvm.add %k, %c1 : i32
+  llvm.br ^inner(%kn, %sumn : i32, i32)
+^after:
+  %jn = llvm.add %j, %c1 : i32
+  llvm.br ^header(%jn, %sum : i32, i32)
+^exit:
+  // CHECK: nvvm.bar.warp.sync
+  // CHECK-NOT: nvvm.bar.warp.sync
+  llvm.store %acc, %out : i32, !llvm.ptr<1>
+  llvm.return
+}
+
+// -----
+
+// Here it finds 0 < 1 and adds 1 to its sum. The inner loop is rewritten, the
+// outer one is not.
+
+// CHECK-LABEL: @keep_entered
+llvm.func @keep_entered(%trip: i32, %end: i32, %out: !llvm.ptr<1>) {
+  %c0 = llvm.mlir.constant(0 : i32) : i32
+  %c1 = llvm.mlir.constant(1 : i32) : i32
+  %one = llvm.mlir.constant(1 : i32) : i32
+  %mask = llvm.mlir.constant(-1 : i32) : i32
+  llvm.br ^header(%c0, %c0 : i32, i32)
+^header(%j: i32, %acc: i32):
+  // CHECK: nvvm.redux.sync
+  %active = llvm.icmp "slt" %j, %trip : i32
+  %z = llvm.zext %active : i1 to i32
+  %r = nvvm.redux.sync max %z, %mask : i32 -> i32
+  %any = llvm.icmp "sgt" %r, %c0 : i32
+  // expected-remark @below {{loop left as it is, all lanes run until the last one is done: a value read after the loop changes while its lane is inactive}}
+  llvm.cond_br %any, ^body, ^exit
+^body:
+  // CHECK: activemask
+  %last = llvm.select %active, %end, %c1 : i1, i32
+  llvm.br ^inner(%c0, %acc : i32, i32)
+^inner(%k: i32, %sum: i32):
+  %go = llvm.icmp "slt" %k, %last : i32
+  %zi = llvm.zext %go : i1 to i32
+  %ri = nvvm.redux.sync max %zi, %mask : i32 -> i32
+  %anyi = llvm.icmp "sgt" %ri, %c0 : i32
+  // expected-remark @below {{applying per-lane loop retirement (verified: 1 live-out value(s) frozen on inactive iterations, predicate monotone)}}
+  llvm.cond_br %anyi, ^step, ^after
+^step:
+  %inc = llvm.select %go, %one, %c0 : i1, i32
+  %sumn = llvm.add %sum, %inc : i32
+  %kn = llvm.add %k, %c1 : i32
+  llvm.br ^inner(%kn, %sumn : i32, i32)
+^after:
+  // CHECK: nvvm.bar.warp.sync
+  %jn = llvm.add %j, %c1 : i32
+  llvm.br ^header(%jn, %sum : i32, i32)
+^exit:
+  // CHECK-NOT: nvvm.bar.warp.sync
+  llvm.store %acc, %out : i32, !llvm.ptr<1>
+  llvm.return
+}

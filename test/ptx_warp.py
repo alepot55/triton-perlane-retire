@@ -205,7 +205,7 @@ class Warp:
             return np.full(LANES, int(a[2:], 16), U64)
         if a.startswith("0d"):
             return np.full(LANES, int(a[2:], 16), U64)
-        return np.full(LANES, int(a, 0) & 0xFFFFFFFFFFFFFFFF, U64)
+        return np.full(LANES, int(a.rstrip("U"), 0) & 0xFFFFFFFFFFFFFFFF, U64)
 
     def val(self, a, t):
         return _view(self.get(a), t)

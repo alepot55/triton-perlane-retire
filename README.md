@@ -116,6 +116,8 @@ $L__BB0_2:
 | Finite automaton, one text per lane | `(pos < end) & ~done` | left alone | rewritten |
 | Sum over the bits of a word, times a row of a table | two nested loops | left alone | both rewritten |
 
+Loops can be nested deeper: an automaton with several active states, in [abstraction-regret](https://github.com/alepot55/abstraction-regret), has four levels.
+
 With tiles of 32, 64 and 128 elements, on one warp. In a tile of 64 a lane has two elements, and leaves when both are done.
 
 These stay as they are:
@@ -146,6 +148,7 @@ Conditions 4 and 5 are one proof by induction. The pass writes L as a list of al
 
 - `tl.where(c, new, old)` is `old` if c implies L. This is what makes joined conditions and two elements per lane work.
 - A masked load whose mask is off gives its `other`.
+- A lane that finds the condition of a nested loop false on arrival does not enter it, so nothing in there changes.
 - `acc + 0.0` is `acc` only if `acc` cannot be -0.0, so a sum has to start from a constant that is not.
 - A comparison stays false if its two sides do not move, or move apart by constant steps, or are known.
 
@@ -175,8 +178,8 @@ A proof written in C++ can be wrong too, so the result is checked from outside, 
 
 - [`test/ptx_warp.py`](test/ptx_warp.py) executes the PTX of a warp, with lanes that go together or in random order. `redux.sync` waits for all of them, as on the GPU.
 - [`test/test_kernels.py`](test/test_kernels.py) runs the 8 kernels before and after the pass, and compares them with a reference.
-- [`test/fuzz.py`](test/fuzz.py) writes random loops, most of which must not be rewritten: half-masked updates, counters that go both ways, flags, floats, nested loops.
-- [`test/nv_per_lane_loop_retirement.mlir`](test/nv_per_lane_loop_retirement.mlir) has 24 loops in MLIR, 10 to rewrite and 14 to leave, one for each rule.
+- [`test/fuzz.py`](test/fuzz.py) writes random loops, most of which must not be rewritten: half-masked updates, counters that go both ways, flags, floats, loops nested up to three levels.
+- [`test/nv_per_lane_loop_retirement.mlir`](test/nv_per_lane_loop_retirement.mlir) has 26 loops in MLIR, 11 to rewrite and 15 to leave, one for each rule.
 
 This found three errors in version 0.1. It rewrote a loop with an unsigned counter going down, and one whose counter leaves the loop as a block argument, and could give another result. On 8 of 1,500 random loops it stopped the compilation. The three are fixed in 0.2.
 

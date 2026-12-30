@@ -64,6 +64,7 @@
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/Support/SaveAndRestore.h"
 #include <map>
+#include <memory>
 #include <set>
 
 namespace mlir {
@@ -262,6 +263,9 @@ using Dnf = SmallVector<Conjunction, 4>;     // empty: false
 constexpr size_t kMaxConjunctions = 64;
 constexpr size_t kMaxLiterals = 24;
 constexpr int kMaxDepth = 64;
+
+// Values evaluated for one loop. Past this the loop is left alone.
+constexpr unsigned kMaxSteps = 200'000;
 // A counter that moves by at most this much needs two million iterations to
 // wrap around.
 constexpr int64_t kMaxStep = 1024;
@@ -294,10 +298,19 @@ static Direction flip(Direction d) {
 // The analysis of one loop
 //===----------------------------------------------------------------------===//
 
+// A loop that is already accepted: a lane runs its body while `input pred rhs`.
+struct AcceptedLoop {
+  NVVM::ReduxOp redux;
+  LLVM::ICmpPredicate pred;
+  APInt rhs{32, 0};
+  Block *preheader = nullptr;
+};
+using AcceptedLoops = DenseMap<Block *, AcceptedLoop>; // by header
+
 class LoopAnalysis {
 public:
-  LoopAnalysis(LLVM::CondBrOp latch, const DenseSet<Operation *> &nestedReduxes)
-      : latch(latch), nestedReduxes(nestedReduxes) {
+  LoopAnalysis(LLVM::CondBrOp latch, const AcceptedLoops &accepted)
+      : latch(latch), accepted(accepted) {
     header = latch->getBlock();
     exitBlk = latch.getFalseDest();
   }
@@ -310,6 +323,7 @@ public:
     if (!isBodySafe(redux))
       return false;
     findEqualSlots();
+    plainValues.clear(); // some slots have another name now
     auto cond = compareDnf(lanePred, laneCmpInput, laneRhs, 0);
     if (!cond)
       return fail("the loop condition is too large");
@@ -335,9 +349,9 @@ private:
   //===--- structure and body ---------------------------------------------===//
 
   // The body is what the latch's true destination reaches without passing
-  // through the header. The latch must be the only way out, and there must be
-  // one preheader that branches unconditionally: the exit synchronises the
-  // lanes of the `activemask` read there, so all of them must get to the exit.
+  // through the header. The latch must be the only way out, and one edge must
+  // come in: the exit synchronises the lanes of the `activemask` read on that
+  // edge, so all of them must get to the exit.
   bool structure() {
     SmallVector<Block *, 8> worklist{latch.getTrueDest()};
     bool reachesHeader = false;
@@ -368,16 +382,19 @@ private:
         return false;
     }
     return preheader && !latchPreds.empty() &&
-           isa<LLVM::BrOp>(preheader->getTerminator());
+           isa<LLVM::BrOp, LLVM::CondBrOp>(preheader->getTerminator()) &&
+           llvm::count(preheader->getSuccessors(), header) == 1;
   }
 
   // Nothing in the loop needs another lane, and nothing is lost when a lane
   // skips the iterations it is masked off in.
   bool isBodySafe(NVVM::ReduxOp redux) {
     auto safe = [&](Operation &op) {
-      if (&op == redux || nestedReduxes.contains(&op) || isPureOp(&op) ||
-          isPlainLoad(&op))
+      if (&op == redux || isPureOp(&op) || isPlainLoad(&op))
         return true;
+      if (auto it = accepted.find(op.getBlock()); it != accepted.end())
+        if (it->second.redux == &op)
+          return true;
       return isa<LLVM::BrOp, LLVM::CondBrOp, LLVM::SwitchOp>(op);
     };
     for (Block *b : inLoop)
@@ -441,7 +458,18 @@ private:
     return true;
   }
 
-  Sym plain(Value v) { return Evaluator(*this, Facts{}).eval(v); }
+  // The value without assumptions. It is kept, unless it was asked for while
+  // something it needs was still open.
+  Sym plain(Value v) {
+    auto it = plainValues.find(v);
+    if (it != plainValues.end())
+      return it->second;
+    unsigned before = openQuestions;
+    Sym s = Evaluator(*this, Facts{}).eval(v);
+    if (openQuestions == before)
+      plainValues.try_emplace(v, s);
+    return s;
+  }
 
   // Evaluates scalars under the assumptions in `facts`.
   class Evaluator {
@@ -488,7 +516,7 @@ private:
       auto it = memo.find(key);
       if (it != memo.end())
         return it->second;
-      if (depth >= kMaxDepth)
+      if (depth >= kMaxDepth || ++loop.steps > kMaxSteps)
         return other(v, path);
       ++depth;
       Sym result = compute(v, path, key);
@@ -629,9 +657,23 @@ private:
       if (!path.empty())
         return self;
 
-      if (v.getType().isInteger(1))
+      if (v.getType().isInteger(1)) {
+        // One operand often decides, and the normal form of the other can be
+        // expensive.
+        bool isAnd = isa<LLVM::AndOp>(def);
+        if (isAnd || isa<LLVM::OrOp>(def)) {
+          Sym a = eval(def->getOperand(0));
+          if (a.isConst() && a.bits.isZero() == isAnd)
+            return a;
+          Sym b = eval(def->getOperand(1));
+          if (b.isConst() && b.bits.isZero() == isAnd)
+            return b;
+          if (a.isConst() || b.isConst())
+            return a.isConst() ? b : a;
+        }
         if (auto b = evalCondition(v))
           return Sym::constant(APInt(1, *b));
+      }
 
       if (auto sel = dyn_cast<LLVM::SelectOp>(def)) {
         if (!sel.getCondition().getType().isInteger(1))
@@ -684,16 +726,48 @@ private:
       return self;
     }
 
+    // Whether the lane does not enter the nested loop at `head`: its condition
+    // is false for the values that come in.
+    bool isSkipped(Block *head, const AcceptedLoop &nested) {
+      if (llvm::is_contained(entering, head)) {
+        ++loop.openQuestions;
+        return true;
+      }
+      auto it = skipped->find(head);
+      if (it != skipped->end())
+        return it->second;
+      unsigned before = loop.openQuestions;
+      Evaluator ev(loop, facts);
+      ev.depth = depth + 1;
+      ev.skipped = skipped;
+      ev.entering = entering;
+      ev.entering.push_back(head); // its arguments are what comes in
+      auto cond = loop.compareDnf(nested.pred, nested.redux->getOperand(0),
+                                  nested.rhs, 0);
+      bool result = cond && ev.isFalse(*cond);
+      if (loop.openQuestions == before)
+        skipped->try_emplace(head, result);
+      return result;
+    }
+
     // An argument of a block of the body. After an `if` all incoming values
-    // must agree. In the header of a nested loop, a value that every iteration
-    // of that loop leaves alone is the one that came in: assume it, and check.
+    // must agree. In the header of a nested loop it is what came in if the lane
+    // does not enter that loop. Or else a value that every iteration of that
+    // loop leaves alone is the one that came in: assume it, and check.
     Sym blockArgument(BlockArgument arg, ArrayRef<int64_t> path,
                       const Sym &self, const Key &key) {
       // A condition on the way around the loop asks for this value again, in
       // another evaluator that does not know the guess.
-      if (!loop.resolving.insert(key).second)
+      if (!loop.resolving.insert(key).second) {
+        ++loop.openQuestions;
         return self;
+      }
       llvm::scope_exit done([&] { loop.resolving.erase(key); });
+      if (auto it = loop.accepted.find(arg.getOwner());
+          it != loop.accepted.end() && isSkipped(arg.getOwner(), it->second)) {
+        Value v = incoming(it->second.preheader, arg);
+        return v ? evalPath(v, SmallVector<int64_t, 2>(path)) : self;
+      }
       SmallVector<Value> in;
       for (Block *pred : arg.getOwner()->getPredecessors()) {
         Value v = incoming(pred, arg);
@@ -762,6 +836,9 @@ private:
       if (isa<LLVM::OrOp>(def)) {
         if (both)
           return Sym::constant(a.bits | b.bits);
+        if ((a.isConst() && a.bits.isAllOnes()) ||
+            (b.isConst() && b.bits.isAllOnes()))
+          return Sym::constant(APInt::getAllOnes(width));
         return b.isZero() ? a : a.isZero() ? b : self;
       }
       if (isa<LLVM::XOrOp>(def)) {
@@ -822,6 +899,9 @@ private:
     LoopAnalysis &loop;
     Facts facts;
     std::map<Key, Sym> memo;
+    std::shared_ptr<std::map<Block *, bool>> skipped =
+        std::make_shared<std::map<Block *, bool>>();
+    SmallVector<Block *, 4> entering;
     int depth = 0;
     bool deciding = false;
   };
@@ -1533,7 +1613,7 @@ private:
   }
 
   LLVM::CondBrOp latch;
-  const DenseSet<Operation *> &nestedReduxes;
+  const AcceptedLoops &accepted;
   Block *header = nullptr;
   Block *exitBlk = nullptr;
   Block *preheader = nullptr;
@@ -1546,6 +1626,9 @@ private:
   unsigned liveOuts = 0;
   bool checkingAddition = false;
   std::set<std::pair<void *, std::vector<int64_t>>> resolving;
+  DenseMap<Value, Sym> plainValues;
+  unsigned openQuestions = 0;
+  unsigned steps = 0;
   StringRef why;
 };
 
@@ -1626,7 +1709,6 @@ struct NVPerLaneLoopRetirement
           NVPerLaneLoopRetirement> {
   struct Match {
     Latch latch;
-    Block *preheader;
     llvm::SmallPtrSet<Block *, 8> blocks;
     bool nested = false;
   };
@@ -1641,14 +1723,14 @@ struct NVPerLaneLoopRetirement
     // A loop can be accepted only after the loops inside it. Go on until
     // nothing changes.
     SmallVector<Match> matches;
-    DenseSet<Operation *> reduxes;
+    AcceptedLoops accepted;
     DenseMap<Operation *, std::string> refused;
     for (bool changed = true; changed;) {
       changed = false;
       for (Latch &latch : pending) {
-        if (reduxes.contains(latch.redux))
+        if (accepted.contains(latch.branch->getBlock()))
           continue;
-        LoopAnalysis loop(latch.branch, reduxes);
+        LoopAnalysis loop(latch.branch, accepted);
         if (!loop.verify(latch.redux, latch.redux.getVal(), latch.pred,
                          latch.rhs)) {
           refused[latch.branch] = loop.getFailure().str();
@@ -1660,12 +1742,13 @@ struct NVPerLaneLoopRetirement
             << loop.getNumLiveOuts()
             << " live-out value(s) frozen on inactive iterations, predicate "
                "monotone)";
-        Match m{latch, loop.getPreheader(), {}};
+        Match m{latch, {}};
         for (Block &b : *latch.branch->getParentRegion())
           if (loop.contains(&b))
             m.blocks.insert(&b);
         matches.push_back(std::move(m));
-        reduxes.insert(latch.redux);
+        accepted[latch.branch->getBlock()] = {latch.redux, latch.pred, latch.rhs,
+                                              loop.getPreheader()};
         changed = true;
       }
     }
@@ -1682,6 +1765,28 @@ struct NVPerLaneLoopRetirement
           m.nested = true;
     for (Match &m : matches)
       rewrite(m);
+  }
+
+  // The block that branches to the loop and to nothing else. The code before
+  // the loop may be another loop, whose exit is the header of this one: then
+  // the edge gets a block of its own.
+  static Block *getEntry(Match &m) {
+    Block *header = m.latch.branch->getBlock();
+    Block *pred = *llvm::find_if(header->getPredecessors(), [&](Block *b) {
+      return !m.blocks.contains(b);
+    });
+    auto branch = dyn_cast<LLVM::CondBrOp>(pred->getTerminator());
+    if (!branch)
+      return pred;
+    unsigned side = branch.getTrueDest() == header ? 0 : 1;
+    MutableOperandRange passed = side == 0 ? branch.getTrueDestOperandsMutable()
+                                           : branch.getFalseDestOperandsMutable();
+    OpBuilder b(branch);
+    Block *entry = b.createBlock(header);
+    LLVM::BrOp::create(b, branch.getLoc(), OperandRange(passed), header);
+    passed.clear();
+    branch->setSuccessor(entry, side);
+    return entry;
   }
 
   void rewrite(Match &m) {
@@ -1707,7 +1812,7 @@ struct NVPerLaneLoopRetirement
     // together, and the barrier would only make them wait.
     if (!m.nested) {
       // The lanes that enter the loop are the ones that meet at its exit.
-      OpBuilder pb(m.preheader->getTerminator());
+      OpBuilder pb(getEntry(m)->getTerminator());
       auto activeMask = LLVM::InlineAsmOp::create(
           pb, loc, pb.getI32Type(), /*operands=*/ValueRange(),
           /*asm_string=*/"activemask.b32 $0;", /*constraints=*/"=r",

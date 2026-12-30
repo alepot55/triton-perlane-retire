@@ -159,17 +159,23 @@ class Loop:
         r.shuffle(body)
         for line in body:
             w("        " + line)
-        if r.random() < 0.25:  # a nested loop
+        if r.random() < 0.4:  # a nested loop
             v = r.choice(self.ints)
             start = r.choice(["active", "active", self.compare()])
             w(f"        k = tl.zeros((BLOCK,), {self.dtype})")
-            w(f"        end = tl.where({start}, lim & 7, 0)")
+            w(f"        end = tl.where({start}, lim & 7, {r.choice([0, 0, 0, 1])})")
             w(f"        part = tl.zeros((BLOCK,), {self.dtype})")
             w("        while tl.max((k < end).to(tl.int32)) > 0:")
             w("            inner = k < end")
             w(f"            part += {r.choice(['tl.where(inner, k + 1, 0)', 'k'])}")
             if r.random() < 0.4:
                 w(f"            {v} += tl.where({r.choice(['inner', 'inner & active'])}, 1, 0)")
+            if r.random() < 0.4:  # and one inside it
+                w(f"            q = tl.zeros((BLOCK,), {self.dtype})")
+                w(f"            stop = tl.where({r.choice(['inner', 'inner', 'active'])}, k & 3, 0)")
+                w("            while tl.max((q < stop).to(tl.int32)) > 0:")
+                w(f"                part += {r.choice(['tl.where(q < stop, q + 1, 0)', 'q', '1'])}")
+                w("                q += 1")
             w(f"            k = {r.choice(['k + 1', 'tl.where(inner, k + 1, k)'])}")
             w(f"        {v} += tl.where({r.choice(['active', 'active', self.compare()])}, part, 0)")
         readable = [v for v in self.ints if not (self.close and v == self.moving)] or self.ints
