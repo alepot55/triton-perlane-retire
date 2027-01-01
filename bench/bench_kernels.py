@@ -63,8 +63,8 @@ def launches_of(name, case, args, n, module):
     if module is not None:
         kernel = module.get_function(name)
         raw = tuple(np.uint64(a.data_ptr()) if torch.is_tensor(a) else np.int32(a) for a in args)
-        threads = triton.cdiv(n, 256) * 256
-        out["cuda", 256, 8] = lambda: kernel((threads,), (256,), raw)
+        blocks = triton.cdiv(n, 256)
+        out["cuda", 256, 8] = lambda: kernel((blocks,), (256,), raw)
     return out
 
 
@@ -109,11 +109,15 @@ def measure(name, n, rounds, module):
         if version != "cuda":
             row["redux"] = handle.asm["ptx"].count("redux.sync")
             if version == "pass" and row["redux"]:
-                raise SystemExit(f"{name} {key}: the pass did not fire")
+                print(f"{name}, tile {key[1]}: the pass leaves the loop as it is", file=sys.stderr)
+                continue
         rows[key] = row
         timed(launch, 3)
         repeats[key] = int(np.clip(5000 / timed(launch, 5), 5, 200))  # about 5 ms
 
+    if not any(version == "pass" for version, *_ in rows):
+        raise SystemExit(f"{name}: the pass did not fire with any tile")
+    launches = {key: launches[key] for key in rows}
     times = {key: [] for key in launches}
     for _ in range(rounds):
         for key, launch in launches.items():

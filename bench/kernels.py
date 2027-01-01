@@ -332,11 +332,16 @@ KERNELS = {
 }
 
 
-def compile_ptx(fn, signature, constexprs, sm=89):
-    """PTX for an NVIDIA GPU that need not be there, with one warp per program."""
+def compile_ptx(fn, signature, constexprs, sm=89, aligned=False):
+    """PTX for an NVIDIA GPU that need not be there, with one warp per program.
+
+    `aligned` is what a launch gives for tensors and sizes divisible by 16: with
+    it Triton loads and stores several elements at once.
+    """
     from triton.backends.compiler import GPUTarget
     from triton.compiler import ASTSource
 
     src = ASTSource(fn=fn, signature={**signature, **{k: "constexpr" for k in constexprs}},
-                    constexprs=constexprs)
+                    constexprs=constexprs,
+                    attrs={(i,): [("tt.divisibility", 16)] for i in range(len(signature))} if aligned else None)
     return triton.compile(src, target=GPUTarget("cuda", sm, 32), options={"num_warps": 1}).asm["ptx"]

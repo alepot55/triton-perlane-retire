@@ -324,6 +324,7 @@ llvm.func @keep_header_liveout(%trip: i32, %out: !llvm.ptr<1>) {
 // -----
 
 // The header runs on every iteration too: a shuffle in it needs all 32 lanes.
+// Each lane has its own sum.
 
 // CHECK-LABEL: @keep_header_collective
 llvm.func @keep_header_collective(%trip: i32, %out: !llvm.ptr<1>) {
@@ -333,7 +334,7 @@ llvm.func @keep_header_collective(%trip: i32, %out: !llvm.ptr<1>) {
   %mask = llvm.mlir.constant(-1 : i32) : i32
   llvm.br ^header(%c0, %c0 : i32, i32)
 ^header(%j: i32, %acc: i32):
-  %shfl = nvvm.shfl.sync bfly %mask, %j, %c1, %c31 : i32 -> i32
+  %shfl = nvvm.shfl.sync bfly %mask, %acc, %c1, %c31 : i32 -> i32
   %pred = llvm.icmp "slt" %j, %trip : i32
   %z = llvm.zext %pred : i1 to i32
   // CHECK: nvvm.redux.sync
@@ -862,6 +863,83 @@ llvm.func @keep_entered(%trip: i32, %end: i32, %out: !llvm.ptr<1>) {
   // CHECK: nvvm.bar.warp.sync
   %jn = llvm.add %j, %c1 : i32
   llvm.br ^header(%jn, %sum : i32, i32)
+^exit:
+  // CHECK-NOT: nvvm.bar.warp.sync
+  llvm.store %acc, %out : i32, !llvm.ptr<1>
+  llvm.return
+}
+
+// -----
+
+// Two elements per lane, and the counter is stored in another layout: Triton
+// shuffles it in every iteration. It is the same in all lanes, so each of them
+// already has what the shuffle brings, whichever element `odd` picks.
+
+// CHECK-LABEL: @retire_shared_counter
+llvm.func @retire_shared_counter(%trip: i32, %lane: i32, %odd: i1, %out: !llvm.ptr<1>) {
+  %c0 = llvm.mlir.constant(0 : i32) : i32
+  %c1 = llvm.mlir.constant(1 : i32) : i32
+  %c31 = llvm.mlir.constant(31 : i32) : i32
+  %mask = llvm.mlir.constant(-1 : i32) : i32
+  %u = llvm.mlir.undef : !llvm.struct<(i32, i32)>
+  %z0 = llvm.insertvalue %c0, %u[0] : !llvm.struct<(i32, i32)>
+  %z1 = llvm.insertvalue %c0, %z0[1] : !llvm.struct<(i32, i32)>
+  llvm.br ^header(%z1, %c0 : !llvm.struct<(i32, i32)>, i32)
+^header(%j: !llvm.struct<(i32, i32)>, %acc: i32):
+  // CHECK-NOT: nvvm.shfl.sync
+  // CHECK-NOT: nvvm.redux.sync
+  // CHECK: nvvm.bar.warp.sync
+  %ja = llvm.extractvalue %j[0] : !llvm.struct<(i32, i32)>
+  %jb = llvm.extractvalue %j[1] : !llvm.struct<(i32, i32)>
+  %mine = llvm.select %odd, %ja, %jb : i1, i32
+  %k = nvvm.shfl.sync idx %mask, %mine, %lane, %c31 : i32 -> i32
+  %active = llvm.icmp "slt" %k, %trip : i32
+  %z = llvm.zext %active : i1 to i32
+  %r = nvvm.redux.sync max %z, %mask : i32 -> i32
+  %any = llvm.icmp "sgt" %r, %c0 : i32
+  // expected-remark @below {{applying per-lane loop retirement (verified: 1 live-out value(s) frozen on inactive iterations, predicate monotone)}}
+  llvm.cond_br %any, ^body, ^exit
+^body:
+  %inc = llvm.select %active, %k, %c0 : i1, i32
+  %accn = llvm.add %acc, %inc : i32
+  %jn = llvm.add %ja, %c1 : i32
+  %n0 = llvm.insertvalue %jn, %u[0] : !llvm.struct<(i32, i32)>
+  %n1 = llvm.insertvalue %jn, %n0[1] : !llvm.struct<(i32, i32)>
+  llvm.br ^header(%n1, %accn : !llvm.struct<(i32, i32)>, i32)
+^exit:
+  llvm.store %acc, %out : i32, !llvm.ptr<1>
+  llvm.return
+}
+
+// -----
+
+// The two elements of the counter start apart, so what a lane receives depends
+// on the element that the other lane picked. The shuffle has to stay.
+
+// CHECK-LABEL: @keep_shuffled_counter
+llvm.func @keep_shuffled_counter(%trip: i32, %lane: i32, %odd: i1, %out: !llvm.ptr<1>) {
+  %c0 = llvm.mlir.constant(0 : i32) : i32
+  %c1 = llvm.mlir.constant(1 : i32) : i32
+  %c31 = llvm.mlir.constant(31 : i32) : i32
+  %mask = llvm.mlir.constant(-1 : i32) : i32
+  llvm.br ^header(%c0, %c1, %c0 : i32, i32, i32)
+^header(%ja: i32, %jb: i32, %acc: i32):
+  // CHECK: nvvm.shfl.sync
+  // CHECK: nvvm.redux.sync
+  %mine = llvm.select %odd, %ja, %jb : i1, i32
+  %k = nvvm.shfl.sync idx %mask, %mine, %lane, %c31 : i32 -> i32
+  %active = llvm.icmp "slt" %k, %trip : i32
+  %z = llvm.zext %active : i1 to i32
+  %r = nvvm.redux.sync max %z, %mask : i32 -> i32
+  %any = llvm.icmp "sgt" %r, %c0 : i32
+  // expected-remark @below {{loop left as it is, all lanes run until the last one is done: the loop has an operation that needs other lanes or that is not known to be pure}}
+  llvm.cond_br %any, ^body, ^exit
+^body:
+  %inc = llvm.select %active, %k, %c0 : i1, i32
+  %accn = llvm.add %acc, %inc : i32
+  %jan = llvm.add %ja, %c1 : i32
+  %jbn = llvm.add %jb, %c1 : i32
+  llvm.br ^header(%jan, %jbn, %accn : i32, i32, i32)
 ^exit:
   // CHECK-NOT: nvvm.bar.warp.sync
   llvm.store %acc, %out : i32, !llvm.ptr<1>
