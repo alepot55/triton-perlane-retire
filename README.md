@@ -118,7 +118,7 @@ $L__BB0_2:
 
 Loops can be nested deeper: an automaton with several active states, in [abstraction-regret](https://github.com/alepot55/abstraction-regret), has four levels.
 
-With tiles of 32, 64 and 128 elements, on one warp. In a tile of 64 a lane has two elements, and leaves when both are done.
+With tiles of 32, 64 and 128 elements, on one warp. In a tile of 64 a lane has two elements, and leaves when both are done. The exception is the sum with a tile of 128 and aligned pointers: there Triton moves the counter through shared memory in every iteration, and the loop stays as it is.
 
 These stay as they are:
 
@@ -139,7 +139,7 @@ The pass is for NVIDIA, sm_80 or later, where Triton has `redux.sync`. It does n
 A loop is rewritten only if all five hold. L is the condition of the lane, what `tl.max` is taken of.
 
 1. **The latch asks "is any lane active".** A `redux.sync` over the full warp mask and a comparison with a constant that together mean "L holds in some lane": `max`, `or` or `add` above 0, or `min` or `and` for a loop that runs until all are done.
-2. **The body needs no other lane and has no effect to lose.** Pure operations and loads only. No store, atomic, barrier or collective, except the latch of a nested loop that is rewritten too.
+2. **The body needs no other lane and has no effect to lose.** Pure operations and loads only. No store, atomic, barrier or collective, except the latch of a nested loop that is rewritten too. A `shfl.sync` of a value that all lanes share, such as a counter that starts at 0 and goes up by 1, is removed first: it gives each lane what it has.
 3. **One way in, one way out.** The latch is the only exit, and every lane in the `activemask` reaches the `bar.warp.sync`.
 4. **What is used after the loop is frozen.** In an iteration where L is false, every value read after the loop keeps its bits.
 5. **The condition is stable.** Once L is false it stays false.
@@ -177,15 +177,39 @@ The check assumes that a signed counter does not wrap around, which takes about 
 A proof written in C++ can be wrong too, so the result is checked from outside, without a GPU.
 
 - [`test/ptx_warp.py`](test/ptx_warp.py) executes the PTX of a warp, with lanes that go together or in random order. `redux.sync` waits for all of them, as on the GPU.
-- [`test/test_kernels.py`](test/test_kernels.py) runs the 8 kernels before and after the pass, and compares them with a reference.
+- [`test/test_kernels.py`](test/test_kernels.py) runs the 8 kernels before and after the pass, with aligned pointers and without, and compares them with a reference.
 - [`test/fuzz.py`](test/fuzz.py) writes random loops, most of which must not be rewritten: half-masked updates, counters that go both ways, flags, floats, loops nested up to three levels.
-- [`test/nv_per_lane_loop_retirement.mlir`](test/nv_per_lane_loop_retirement.mlir) has 26 loops in MLIR, 11 to rewrite and 15 to leave, one for each rule.
+- [`test/nv_per_lane_loop_retirement.mlir`](test/nv_per_lane_loop_retirement.mlir) has 28 loops in MLIR, 12 to rewrite and 16 to leave, one for each rule.
 
-This found three errors in version 0.1. It rewrote a loop with an unsigned counter going down, and one whose counter leaves the loop as a block argument, and could give another result. On 8 of 1,500 random loops it stopped the compilation. The three are fixed in 0.2.
+This found three errors in version 0.1. It rewrote a loop with an unsigned counter going down, and one whose counter leaves the loop as a block argument, and could give another result. On 8 of 1,500 random loops it stopped the compilation. The three are fixed in 0.2. The first run on a GPU found a loop that 0.2.0 left alone: a launch tells Triton that the pointers are aligned, and the tests did not. Since 0.2.1 they do.
 
 ## Measured
 
-The [benchmark](bench/bench_perlane_retire.py) on an RTX 4070 with Triton 3.9.0, median microseconds:
+### The 8 kernels, next to CUDA
+
+Microseconds for about a million elements, the best tile of each version. CUDA is [the same work](bench/threads.cu) with one thread per element.
+
+| Kernel | L4: Triton | With the pass | CUDA | Times faster | A100: Triton | With the pass | CUDA | Times faster |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| sum | 65.3 | 23.9 | 16.8 | 2.73 | 69.7 | 35.2 | 14.8 | 1.98 |
+| gcd | 90.4 | 88.3 | 77.7 | 1.02 | 62.3 | 57.3 | 55.9 | 1.09 |
+| collatz | 468 | 313 | 387 | 1.50 | 360 | 250 | 309 | 1.44 |
+| mandelbrot | 162 | 101 | 88.4 | 1.61 | 132 | 90.8 | 83.3 | 1.45 |
+| spmv | 915 | 766 | 773 | 1.19 | 426 | 266 | 264 | 1.60 |
+| probe | 75.7 | 53.2 | 43.7 | 1.42 | 60.7 | 35.9 | 34.6 | 1.69 |
+| dfa | 2,400 | 2,275 | 2,319 | 1.05 | 1,011 | 1,152 | 991 | 0.88 |
+| bits | 247 | 195 | 161 | 1.26 | 165 | 118 | 97.7 | 1.40 |
+
+- **Where it helps:** 1.4 to 2.7 times on sum, Collatz, Mandelbrot and the hash table, 1.2 to 1.6 on the sparse matrix and the two nested loops.
+- **Where it does not:** gcd gains 2 to 9 percent. The automaton gains 5 percent on the L4 and **loses 14 percent on the A100**, where Triton without the pass is fastest with tiles of 64.
+- **Next to CUDA:** apart from sum, a kernel with the pass takes 0.8 to 1.2 times what CUDA takes.
+- Use tiles of 32. With 64 a lane has two elements and leaves later, and the pass often gains little or loses.
+
+Every result agrees bit for bit with Triton without the pass, and with the reference where there is one. Triton 3.9.0, PyTorch 2.16.0, 1 January 2027, rented cards, median of 15. All the tiles, with the ranges: [`l4.json`](bench/results/l4.json), [`a100.json`](bench/results/a100.json). To repeat it: `python bench/bench_kernels.py`, with PyTorch and cupy.
+
+### The sum, on an RTX 4070
+
+The [benchmark](bench/bench_perlane_retire.py) of the first version, on an RTX 4070 with Triton 3.9.0, median microseconds:
 
 | | Triton | With the pass | |
 | --- | --- | --- | --- |
@@ -195,7 +219,7 @@ The [benchmark](bench/bench_perlane_retire.py) on an RTX 4070 with Triton 3.9.0,
 
 The launch from Python costs 16 to 18 microseconds more on an efficiency core of this processor, an i7-12700, so the ratio depends on where the process runs. Every run agrees with the CPU reference bit for bit.
 
-**This is a best case**, because LLVM replaces the loop with a formula. Nsight counts 36.1 million issued instructions before and 0.92 million after, 39 times fewer: that is 28 per warp, with no loop left. There is no timing yet for the other kernels, where the loop stays a loop: [`bench/bench_kernels.py`](bench/bench_kernels.py) measures all 8, and the same work [written in CUDA](bench/threads.cu) with one thread per element. This table was made with version 0.1, which writes the same PTX for this kernel.
+**This is a best case**, because LLVM replaces the loop with a formula. Nsight counts 36.1 million issued instructions before and 0.92 million after, 39 times fewer: that is 28 per warp, with no loop left. This table was made with version 0.1, which writes the same PTX for this kernel.
 
 To repeat it, install PyTorch with CUDA and run `python bench/bench_perlane_retire.py` in the same shell. It fails if the results differ or the pass did not run.
 
