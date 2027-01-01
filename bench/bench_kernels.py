@@ -63,8 +63,8 @@ def launches_of(name, case, args, n, module):
     if module is not None:
         kernel = module.get_function(name)
         raw = tuple(np.uint64(a.data_ptr()) if torch.is_tensor(a) else np.int32(a) for a in args)
-        threads = triton.cdiv(n, 256) * 256
-        out["cuda", 256, 8] = lambda: kernel((threads,), (256,), raw)
+        blocks = triton.cdiv(n, 256)
+        out["cuda", 256, 8] = lambda: kernel((blocks,), (256,), raw)
     return out
 
 
