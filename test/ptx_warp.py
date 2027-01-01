@@ -1,7 +1,7 @@
 """Run the PTX of a Triton kernel on the CPU, one warp at a time.
 
-The 32 lanes have their own program counters. `redux.sync` and `bar.warp.sync`
-make a lane wait for the lanes in its mask, as the PTX manual says. Everything
+The 32 lanes have their own program counters. `redux.sync`, `shfl.sync` and
+`bar.warp.sync` make a lane wait for the lanes in its mask, as the PTX manual says. Everything
 else a lane does alone, so the result must not depend on which lanes run first.
 Two orders are available:
 
@@ -211,6 +211,8 @@ class Warp:
         return _view(self.get(a), t)
 
     def set(self, reg, value, lanes):
+        if not reg.startswith("%"):
+            raise NotImplementedError(f"write to {reg}")
         new = self.regs[reg].copy()
         new[lanes] = value[lanes]
         self.regs[reg] = new
@@ -224,7 +226,7 @@ class Warp:
             if not live.any():
                 return self
             waiting = np.array([live[i] and code[self.pc[i]][1].startswith(
-                ("redux.sync", "bar.warp.sync", "activemask")) for i in range(LANES)])
+                ("redux.sync", "shfl.sync", "bar.warp.sync", "activemask")) for i in range(LANES)])
             ready = live & ~waiting
             if not ready.any():
                 self._synchronise(live)
@@ -267,6 +269,13 @@ class Warp:
                          "or": np.bitwise_or.reduce, "and": np.bitwise_and.reduce,
                          "xor": np.bitwise_xor.reduce}[kind](v)
                     self.set(args[0], _raw(np.full(LANES, r, v.dtype)), here)
+                if op.startswith("shfl.sync"):
+                    if parts[2] != "idx" or "|" in args[0] or args[3] != "31":
+                        raise NotImplementedError(op)
+                    lanes = self.val(args[2], "u32") & 31
+                    if not here[lanes[here]].all():
+                        raise PtxError("shfl.sync reads a lane that is not in its mask")
+                    self.set(args[0], _raw(self.val(args[1], "u32")[lanes]), here)
             self._count(op, here)
             self.pc[here] += 1
             return
@@ -318,6 +327,18 @@ class Warp:
                         self.mem.store(int(addr[i]) + off + k * size, size, v[i])
             return
         if name == "mov":
+            if "{" in a[0] + a[1]:  # a register of 64 bits as two halves
+                if t != "b64":
+                    raise NotImplementedError(op)
+                if "{" in a[1]:
+                    low, high = (self.get(r.strip()) & U64(0xFFFFFFFF) for r in a[1].strip("{} ").split(","))
+                    self.set(a[0], low | high << U64(32), on)
+                else:
+                    v = self.get(a[1])
+                    for reg, half in zip(a[0].strip("{} ").split(","), (v & U64(0xFFFFFFFF), v >> U64(32))):
+                        if reg.strip() != "_":
+                            self.set(reg.strip(), half, on)
+                return
             v = self.get(a[1])
             self.set(a[0], (v != 0).astype(U64) if t == "pred" else _raw(_view(v, t)), on)
             return

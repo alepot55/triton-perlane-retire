@@ -91,7 +91,7 @@ def _cache_key(lib) -> str:
     # Computed once: the hook is re-evaluated on every kernel launch to build
     # the compilation cache key, so it must be cheap. The library's bytes are
     # part of it, so rebuilding the pass invalidates cached kernels.
-    parts = ["perlane-retire-v0.2.0", pathlib.Path(__file__).read_text()]
+    parts = ["perlane-retire-v0.2.1", pathlib.Path(__file__).read_text()]
     if lib is not None:
         parts.append(hashlib.sha256(lib.read_bytes()).hexdigest())
     return ":".join(parts)

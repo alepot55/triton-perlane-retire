@@ -1,6 +1,7 @@
 """The kernels of bench/kernels.py, with and without the pass, on the CPU.
 
-Each one is compiled to PTX for sm_89 twice and both are run by ptx_warp.py on
+Each one is compiled to PTX for sm_89 with and without the pass, for any
+pointers and for aligned ones as in most launches, and both are run by ptx_warp.py on
 the same input. The pass must fire, the results must be the same bit for bit,
 in both orders of the lanes, and equal to the reference.
 
@@ -27,19 +28,20 @@ PROGRAMS = 2
 
 
 def check(job):
-    name, block = job
+    name, block, aligned = job
     import kernels
     import perlane_retire
     import ptx_warp
 
     case = kernels.KERNELS[name]
     const = {**case.constexprs, "BLOCK": block}
-    base = kernels.compile_ptx(case.fn, case.signature, const)
+    base = kernels.compile_ptx(case.fn, case.signature, const, aligned=aligned)
     perlane_retire.enable()
-    ours = kernels.compile_ptx(case.fn, case.signature, const)
+    ours = kernels.compile_ptx(case.fn, case.signature, const, aligned=aligned)
     perlane_retire.disable()
 
-    n = PROGRAMS * block - 5  # the last lanes have nothing to do
+    # The last lanes have nothing to do.
+    n = PROGRAMS * block - (16 if aligned else 5)
     args = case.make(n, np.random.default_rng(block))
 
     def run(ptx, order):
@@ -57,18 +59,18 @@ def check(job):
         errors.append("the pass changes the result")
     if "redux.sync" not in base or "redux.sync" in ours or ours.count("bar.warp.sync") != 1:
         errors.append("the pass did not fire")
-    return name, block, before, after, errors
+    return name, block, aligned, before, after, errors
 
 
 def main() -> int:
     import kernels
 
-    jobs = [(k, b) for k in kernels.KERNELS for b in (32, 64)]
+    jobs = [(k, b, a) for k in kernels.KERNELS for b in (32, 64) for a in (False, True)]
     failed = 0
-    print(f"{'kernel':<12}{'tile':>5}{'issued':>9}{'with the pass':>15}")
+    print(f"{'kernel':<12}{'tile':>5}{'aligned':>9}{'issued':>9}{'with the pass':>15}")
     with ProcessPoolExecutor(os.cpu_count()) as pool:
-        for name, block, before, after, errors in pool.map(check, jobs):
-            print(f"{name:<12}{block:>5}{before:>9}{after:>15}  {', '.join(errors) or 'ok'}")
+        for name, block, aligned, before, after, errors in pool.map(check, jobs):
+            print(f"{name:<12}{block:>5}{'yes' if aligned else 'no':>9}{before:>9}{after:>15}  {', '.join(errors) or 'ok'}")
             failed += bool(errors)
     print("FAIL" if failed else "PASS")
     return 1 if failed else 0

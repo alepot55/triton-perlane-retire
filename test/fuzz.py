@@ -210,7 +210,7 @@ def run_chunk(job):
 
     results = []
     for seed in seeds:
-        block = Loop(seed).block
+        block, aligned = Loop(seed).block, seed % 2 == 1
         fn, sig = getattr(module, f"loop_{seed}"), dict(data="*i32", out="*i32", n="i32")
         n = block * PROGRAMS
         data = np.random.default_rng(seed).integers(0, 24, size=DATA).astype(np.int32)
@@ -221,13 +221,13 @@ def run_chunk(job):
             return out
 
         try:
-            base = kernels.compile_ptx(fn, sig, dict(BLOCK=block))
+            base = kernels.compile_ptx(fn, sig, dict(BLOCK=block), aligned=aligned)
         except Exception as e:
             results.append((seed, f"not compiled: {type(e).__name__}"))
             continue
         perlane_retire.enable()
         try:
-            ours = kernels.compile_ptx(fn, sig, dict(BLOCK=block))
+            ours = kernels.compile_ptx(fn, sig, dict(BLOCK=block), aligned=aligned)
         except Exception as e:
             results.append((seed, f"WRONG the pass breaks the compilation: {e}"))
             continue

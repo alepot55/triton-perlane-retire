@@ -335,6 +335,14 @@ public:
     return checkLiveOuts();
   }
 
+  // The two blocks that enter the header, if the loop has the structure of (3)
+  // and one back edge.
+  std::optional<std::pair<Block *, Block *>> getEdges() {
+    if (!structure() || latchPreds.size() != 1)
+      return std::nullopt;
+    return std::pair(preheader, latchPreds.front());
+  }
+
   Block *getPreheader() const { return preheader; }
   bool contains(Block *b) const { return inLoop.contains(b); }
   unsigned getNumLiveOuts() const { return liveOuts; }
@@ -1704,6 +1712,158 @@ static std::optional<Latch> matchLatch(LLVM::CondBrOp branch) {
   return std::nullopt;
 }
 
+//===----------------------------------------------------------------------===//
+// Shuffles of a value that all lanes share
+//===----------------------------------------------------------------------===//
+
+// With two elements per lane and aligned pointers Triton loads and stores the
+// pairs as vectors, and keeps the counter of the loop in another layout. It
+// then converts it with `nvvm.shfl.sync` in every iteration, although a
+// counter that starts at a constant and moves by a constant is the same in all
+// lanes. Such a shuffle gives each lane what it already has.
+//
+// This runs before any loop is rewritten, when the lanes take every latch in
+// `loops` together: an argument of such a header is the same in all lanes if
+// what enters it from both edges is. While that is being decided it is assumed,
+// as in any induction.
+class SharedValues {
+public:
+  using Loops = DenseMap<Block *, std::pair<Block *, Block *>>; // by header
+  explicit SharedValues(const Loops &loops) : loops(loops) {}
+
+  bool isShared(Value v) {
+    steps = 0;
+    assumedShared.clear();
+    assumedEqual.clear();
+    return shared(v);
+  }
+
+private:
+  static constexpr unsigned kMaxSteps = 2000;
+  using Slot = std::pair<Value, int64_t>; // an argument, and a field or -1
+
+  // The argument, or field of a struct-typed argument, that `v` reads.
+  // Looks through the structs that are built on the way.
+  static Value look(Value v) {
+    while (auto get = v.getDefiningOp<LLVM::ExtractValueOp>()) {
+      if (get.getPosition().size() != 1)
+        return v;
+      Value field = fieldOf(get.getContainer(), get.getPosition()[0]);
+      if (!field)
+        return v;
+      v = field;
+    }
+    return v;
+  }
+  static Value fieldOf(Value s, int64_t i) {
+    while (auto put = s.getDefiningOp<LLVM::InsertValueOp>()) {
+      if (put.getPosition().size() != 1)
+        return {};
+      if (put.getPosition()[0] == i)
+        return put.getValue();
+      s = put.getContainer();
+    }
+    return {};
+  }
+  std::optional<Slot> slotOf(Value v) const {
+    int64_t field = -1;
+    if (auto get = v.getDefiningOp<LLVM::ExtractValueOp>()) {
+      if (get.getPosition().size() != 1)
+        return std::nullopt;
+      field = get.getPosition()[0];
+      v = get.getContainer();
+    }
+    auto arg = dyn_cast<BlockArgument>(v);
+    if (!arg || !loops.contains(arg.getOwner()))
+      return std::nullopt;
+    return Slot(v, field);
+  }
+  // What enters the slot from `pred`.
+  static Value incoming(Slot slot, Block *pred) {
+    auto arg = cast<BlockArgument>(slot.first);
+    auto branch = cast<BranchOpInterface>(pred->getTerminator());
+    for (unsigned i = 0, e = pred->getNumSuccessors(); i != e; ++i)
+      if (pred->getSuccessor(i) == arg.getOwner()) {
+        Value v = branch.getSuccessorOperands(i)[arg.getArgNumber()];
+        return !v || slot.second < 0 ? v : fieldOf(v, slot.second);
+      }
+    return {};
+  }
+
+  bool shared(Value v) {
+    v = look(v);
+    if (++steps > kMaxSteps)
+      return false;
+    if (auto slot = slotOf(v)) {
+      if (llvm::is_contained(assumedShared, *slot))
+        return true;
+      assumedShared.push_back(*slot);
+      auto [entry, back] = loops.lookup(
+          cast<BlockArgument>(slot->first).getOwner());
+      Value a = incoming(*slot, entry), b = incoming(*slot, back);
+      bool ok = a && b && shared(a) && shared(b);
+      assumedShared.pop_back();
+      return ok;
+    }
+    if (auto arg = dyn_cast<BlockArgument>(v)) {
+      auto func = dyn_cast<LLVM::LLVMFuncOp>(arg.getOwner()->getParentOp());
+      return func && arg.getOwner()->isEntryBlock() &&
+             func->hasAttr(NVVM::NVVMDialect::getKernelFuncAttrName());
+    }
+    Operation *def = v.getDefiningOp();
+    if (!isPureOp(def) ||
+        isa<LLVM::UndefOp, LLVM::PoisonOp, LLVM::FreezeOp>(def))
+      return false;
+    if (auto select = dyn_cast<LLVM::SelectOp>(def))
+      if (equal(select.getTrueValue(), select.getFalseValue()))
+        return shared(select.getTrueValue());
+    return llvm::all_of(def->getOperands(), [&](Value o) { return shared(o); });
+  }
+
+  // `a` and `b` are the same value, in every iteration.
+  bool equal(Value a, Value b) {
+    a = look(a);
+    b = look(b);
+    if (a == b)
+      return true;
+    if (++steps > kMaxSteps || a.getType() != b.getType())
+      return false;
+    auto x = slotOf(a), y = slotOf(b);
+    if (x && y) {
+      auto arg = cast<BlockArgument>(x->first);
+      if (arg.getOwner() != cast<BlockArgument>(y->first).getOwner())
+        return false;
+      std::pair<Slot, Slot> pair(*x, *y);
+      if (llvm::is_contained(assumedEqual, pair))
+        return true;
+      assumedEqual.push_back(pair);
+      auto [entry, back] = loops.lookup(arg.getOwner());
+      bool ok = true;
+      for (Block *pred : {entry, back}) {
+        Value p = incoming(*x, pred), q = incoming(*y, pred);
+        ok = ok && p && q && equal(p, q);
+      }
+      assumedEqual.pop_back();
+      return ok;
+    }
+    Operation *p = a.getDefiningOp(), *q = b.getDefiningOp();
+    if (!p || !q || p->getName() != q->getName() || !isPureOp(p) ||
+        !isPureOp(q) || p->getNumOperands() != q->getNumOperands() ||
+        p->getAttrDictionary() != q->getAttrDictionary() ||
+        isa<LLVM::UndefOp, LLVM::PoisonOp, LLVM::FreezeOp>(p))
+      return false;
+    return llvm::all_of(llvm::zip(p->getOperands(), q->getOperands()),
+                        [&](auto o) {
+                          return equal(std::get<0>(o), std::get<1>(o));
+                        });
+  }
+
+  const Loops &loops;
+  SmallVector<Slot, 4> assumedShared;
+  SmallVector<std::pair<Slot, Slot>, 4> assumedEqual;
+  unsigned steps = 0;
+};
+
 struct NVPerLaneLoopRetirement
     : public mlir::triton::plugin::impl::NVPerLaneLoopRetirementBase<
           NVPerLaneLoopRetirement> {
@@ -1719,6 +1879,8 @@ struct NVPerLaneLoopRetirement
       if (auto latch = matchLatch(branch))
         pending.push_back(*latch);
     });
+
+    removeSharedShuffles(pending);
 
     // A loop can be accepted only after the loops inside it. Go on until
     // nothing changes.
@@ -1765,6 +1927,34 @@ struct NVPerLaneLoopRetirement
           m.nested = true;
     for (Match &m : matches)
       rewrite(m);
+  }
+
+  void removeSharedShuffles(ArrayRef<Latch> pending) {
+    SharedValues::Loops loops;
+    AcceptedLoops none;
+    SmallVector<NVVM::ShflOp> shuffles;
+    for (const Latch &latch : pending) {
+      LoopAnalysis loop(latch.branch, none);
+      auto edges = loop.getEdges();
+      if (!edges)
+        continue;
+      loops[latch.branch->getBlock()] = *edges;
+      for (Block &b : *latch.branch->getParentRegion())
+        if (loop.contains(&b))
+          llvm::append_range(shuffles, b.getOps<NVVM::ShflOp>());
+    }
+    SharedValues values(loops);
+    llvm::SmallPtrSet<Operation *, 8> seen; // a nested one is there twice
+    SmallVector<NVVM::ShflOp> useless;
+    for (NVVM::ShflOp shuffle : shuffles)
+      if (seen.insert(shuffle).second && !shuffle.getReturnValueAndIsValid() &&
+          shuffle.getType() == shuffle.getVal().getType() &&
+          values.isShared(shuffle.getVal()))
+        useless.push_back(shuffle);
+    for (NVVM::ShflOp shuffle : useless) {
+      shuffle.replaceAllUsesWith(shuffle.getVal());
+      shuffle.erase();
+    }
   }
 
   // The block that branches to the loop and to nothing else. The code before
@@ -1859,13 +2049,13 @@ static void registerPerLaneRetirePass() {
 using namespace mlir::triton;
 
 TRITON_PLUGIN_API plugin::PluginInfo *tritonGetPluginInfo() {
-  static plugin::PassInfo pass = {"nv_per_lane_loop_retirement", "0.2.0",
+  static plugin::PassInfo pass = {"nv_per_lane_loop_retirement", "0.2.1",
                                   addPerLaneRetirePass,
                                   registerPerLaneRetirePass};
   static plugin::PassInfo passes[] = {pass};
   static plugin::PluginInfo info = {TRITON_PLUGIN_API_VERSION,
                                     "PerLaneLoopRetirement",
-                                    "0.2.0",
+                                    "0.2.1",
                                     passes,
                                     1,
                                     nullptr,
